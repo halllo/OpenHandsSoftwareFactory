@@ -125,13 +125,37 @@ They use the profile **protected-chat**, which has no secrets and uses the model
 
 Protected chats can't access Azure DevOps or create automations. If a chat needs a secret, enable just that one under **Agents → protected-chat → Edit → Secrets**.
 
+### Skills and browser tests
+
+Agents can use the skills in `~/.agents/skills` on your Mac, including their scripts and references. They can read everything in that folder, so don't keep secrets there. A script only runs if its tools are in the container.
+
+`playwright-cli` is installed and uses the container's Chromium. Agents can't download other browsers, so a repo with its own Playwright tests must use that one in `playwright.config`:
+
+```js
+use: { launchOptions: { executablePath: process.env.CHROME_BIN } }
+```
+
+### Containers for agents
+
+Agents can use `docker` and `docker compose`, for example to test a backend with its database. These containers run inside the agent's own container, so they share its 2 GB of memory.
+
+They can use any public image from Docker Hub and Microsoft's registry (`mcr.microsoft.com`). Each conversation downloads its images again.
+
+The .NET 10 and 11 SDKs and the Aspire CLI are installed too. `aspire start` runs an app's databases the same way.
+
+Two agents can use the same port, because each has its own network address.
+
+Everything in these containers is deleted when the agent's container stops, 5 minutes after the agent finishes. The files in its workspace stay.
+
 ### Allowing websites
 
-Agents can download npm and NuGet packages. All other websites are blocked. To allow one, add its exact address in `config.json` and restart Canvas:
+Agents can download npm and NuGet packages and container images. All other websites are blocked. To allow one, add its exact address to `allowed_hosts` in `config.json` and restart Canvas:
 
 ```json
-"allowed_hosts": ["registry.npmjs.org", "api.nuget.org"]
+"allowed_hosts": ["registry.npmjs.org", "api.nuget.org", "example.com"]
 ```
+
+Microsoft's registry sends downloads from a server near you. `westeurope.data.mcr.microsoft.com` is listed; elsewhere, use the address from the error message.
 
 This applies to all agents. Anything they can read could be sent to a listed site, so keep the list short.
 

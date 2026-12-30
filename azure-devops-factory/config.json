@@ -21,6 +21,12 @@
   "max_tokens_per_day": 3000000,
   "allowed_hosts": [
     "registry.npmjs.org",
-    "api.nuget.org"
+    "api.nuget.org",
+    "registry-1.docker.io",
+    "auth.docker.io",
+    "production.cloudfront.docker.com",
+    "production.cloudflare.docker.com",
+    "mcr.microsoft.com",
+    "westeurope.data.mcr.microsoft.com"
   ]
 }

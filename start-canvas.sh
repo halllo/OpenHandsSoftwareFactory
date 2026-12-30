@@ -12,7 +12,20 @@ export PATH="$PWD/bin:$PATH"
 
 export OH_CONVERSATION_RUNTIME=docker
 # Agent Server 1.73.1, the version agent-canvas 1.60.0 pins. Update both together.
-export OH_CONVERSATION_IMAGE="${OH_CONVERSATION_IMAGE:-ghcr.io/openhands/agent-server@sha256:00e941ec17090190bf44298fb522ac5127970f31a1dff79e40e6d5048a168d9d}"
+agent_server=ghcr.io/openhands/agent-server@sha256:00e941ec17090190bf44298fb522ac5127970f31a1dff79e40e6d5048a168d9d
+# Agents use that image plus playwright-cli and containers of their own. It's built once, and again when
+# agent-image/ or the base changes.
+if [[ -z "${OH_CONVERSATION_IMAGE:-}" ]]; then
+  version="$( (echo "$agent_server"; cat agent-image/*) | shasum -a 256 | cut -c1-12)"
+  OH_CONVERSATION_IMAGE="localhost/openhands-agent:$version"
+  podman image exists "$OH_CONVERSATION_IMAGE" ||
+    podman build --build-arg BASE="$agent_server" --build-arg AGENT_UID="$(id -u)" -t "$OH_CONVERSATION_IMAGE" agent-image
+  # Canvas turns off the agents' browser tool for images it doesn't know, unless told they have one.
+  export OH_CONVERSATION_IMAGE_HAS_BROWSER=1
+  # Tells bin/docker that agents can run containers in this image.
+  export AGENT_CONTAINERS=1
+fi
+export OH_CONVERSATION_IMAGE
 # Per-conversation limits. The upstream default is 4g, half of this 8 GB Podman machine.
 export OH_CONVERSATION_CONTAINER_MEMORY="${OH_CONVERSATION_CONTAINER_MEMORY:-2g}"
 export OH_CONVERSATION_CONTAINER_CPUS="${OH_CONVERSATION_CONTAINER_CPUS:-2}"

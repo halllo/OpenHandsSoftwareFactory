@@ -1,15 +1,33 @@
 #!/usr/bin/env bash
-# Canvas calls this instead of docker. It passes everything on to Podman, with two changes:
+# Canvas calls this instead of docker. It passes everything on to Podman, with five changes:
 # - Canvas sets HOME to a path that only exists in the container. Podman needs the real one to
 #   find its machine, so restore it here and pass Canvas's value on explicitly.
 # - Agent containers join a network without internet access. Only the gateway is reachable.
+# - Agents can read ~/.agents/skills. Canvas sends them only each SKILL.md, not its scripts and
+#   references. The path must be the same as on the Mac, because Canvas tells agents that one.
+# - With our own image, agents can run containers inside theirs. That needs three capabilities, a network
+#   device and a readable /proc. The image keeps the capabilities away from the agent itself, and nothing
+#   here gives it access to the Mac's Podman.
+# - With our own image, Aspire's sockets are kept in the container instead of the shared home folder.
 set -euo pipefail
 container_home="$HOME"
 export HOME="$CANVAS_REAL_HOME"
 [[ "${1:-}" == "run" ]] || exec podman "$@"
+shift
 
 args=()
+skills="$CANVAS_REAL_HOME/.agents/skills"
+if [[ -d "$skills" ]]; then args+=(-v "$skills:$skills:ro"); fi
+if [[ -n "${AGENT_CONTAINERS:-}" ]]; then
+  args+=(--cap-add SETUID --cap-add SETGID --cap-add SYS_CHROOT --device /dev/net/tun --security-opt unmask=ALL)
+  args+=(-v /var/lib/agent-containers)
+  # Aspire keeps its sockets here, and sockets don't work in folders shared from the Mac.
+  args+=(--mount "type=tmpfs,destination=$container_home/.aspire/cli/bch,tmpfs-mode=0700,chown=true")
+fi
 for arg in "$@"; do
+  if [[ -n "${AGENT_CONTAINERS:-}" && "$arg" == no-new-privileges ]]; then
+    arg=label=type:container_engine_t  # SELinux's rules for a container that runs containers
+  fi
   case "$arg" in
     HOME) args+=("HOME=$container_home") ;;
     host.docker.internal:host-gateway) args+=("host.docker.internal:$AGENT_RELAY_IP") ;;
@@ -23,4 +41,4 @@ proxy="http://host.docker.internal:$AGENT_GATEWAY_PORT"
 exec podman run --network openhands-agents \
   -e "HTTPS_PROXY=$proxy" -e "https_proxy=$proxy" \
   -e "NO_PROXY=host.docker.internal,localhost,127.0.0.1" -e "no_proxy=host.docker.internal,localhost,127.0.0.1" \
-  "${args[@]:1}"
+  "${args[@]}"

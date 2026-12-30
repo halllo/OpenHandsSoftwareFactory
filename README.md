@@ -69,7 +69,9 @@ Four steps take a work item from rough idea to merged code: **triage**, **develo
 ## Isolation
 
 - **Agents hold no real credentials.** They get limited keys that work only at the gateway.
-- **Agents have no internet access.** Their Podman network has no way out except a small relay container, which leads only to the gateway. Websites must be listed in `allowed_hosts`; npm and NuGet are.
+- **Agents have no internet access.** Their Podman network has no way out except a small relay container, which leads only to the gateway. Websites must be listed in `allowed_hosts`; npm, NuGet, Docker Hub and Microsoft's container registry are.
+- **Agents can read `~/.agents/skills`,** but not change it. Don't keep secrets there. Nothing else from your home folder is shared.
+- **Agents can run containers, but only inside their own.** They use a separate, rootless Podman in there and have no access to the Mac's. This needs somewhat looser settings for the agent container: three capabilities that only two helper programs can use, no `no-new-privileges`, an unmasked `/proc`, access to `/dev/net/tun`, and the SELinux type for container engines.
 
 **Known gaps:** Canvas's default profile gets every secret, so use `protected-chat` for your own chats. Agents share a network and could try to reach each other.
 
@@ -78,7 +80,8 @@ Four steps take a work item from rough idea to merged code: **triage**, **develo
 | Path | Purpose |
 |---|---|
 | [start-canvas.sh](start-canvas.sh) | Starts Canvas, the gateway, the relay and the status page |
-| [bin/docker](bin/docker) | Lets Canvas use Podman and isolates the agent containers |
+| [bin/docker](bin/docker) | Lets Canvas use Podman, isolates the agent containers and gives them your skills |
+| [agent-image/](agent-image) | Adds `playwright-cli`, .NET, Aspire and nested containers to the agents' container image |
 | [bin/relay.py](bin/relay.py) | Connects the isolated network to the gateway |
 | [azure-devops-factory/](azure-devops-factory/README.md) | The four steps, the gateway and the status page |
 | [tutorial/](tutorial) | The tutorial's screenshots and example app |
