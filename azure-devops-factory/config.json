@@ -1,0 +1,26 @@
+{
+  "organization": "your-organization",
+  "project": "your-project",
+  "repository": "your-repository",
+  "triage_tag": "openhands-triage",
+  "question_tag": "openhands-question",
+  "ready_tag": "openhands-ready",
+  "working_tags": {
+    "triage": "openhands-triaging",
+    "developer": "openhands-developing",
+    "review": "openhands-reviewing"
+  },
+  "branch_prefix": "openhands/wi",
+  "token_secret": "AZURE_DEVOPS_TOKEN",
+  "bedrock_profile": "eu.anthropic.claude-sonnet-5-5",
+  "gateway_port": 18010,
+  "status_port": 18011,
+  "max_agents_per_run": 1,
+  "max_active_agents": 3,
+  "max_fix_rounds": 3,
+  "max_tokens_per_day": 3000000,
+  "allowed_hosts": [
+    "registry.npmjs.org",
+    "api.nuget.org"
+  ]
+}

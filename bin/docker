@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Canvas calls this instead of docker. It passes everything on to Podman, with two changes:
+# - Canvas sets HOME to a path that only exists in the container. Podman needs the real one to
+#   find its machine, so restore it here and pass Canvas's value on explicitly.
+# - Agent containers join a network without internet access. Only the gateway is reachable.
+set -euo pipefail
+container_home="$HOME"
+export HOME="$CANVAS_REAL_HOME"
+[[ "${1:-}" == "run" ]] || exec podman "$@"
+
+args=()
+for arg in "$@"; do
+  case "$arg" in
+    HOME) args+=("HOME=$container_home") ;;
+    host.docker.internal:host-gateway) args+=("host.docker.internal:$AGENT_RELAY_IP") ;;
+    --network|--network=*|--net|--net=*) echo "bin/docker: Canvas set its own network, refusing" >&2; exit 1 ;;
+    *) args+=("$arg") ;;
+  esac
+done
+# Without the relay the network has no way out, so a failure here never opens anything.
+podman start openhands-relay >/dev/null
+proxy="http://host.docker.internal:$AGENT_GATEWAY_PORT"
+exec podman run --network openhands-agents \
+  -e "HTTPS_PROXY=$proxy" -e "https_proxy=$proxy" \
+  -e "NO_PROXY=host.docker.internal,localhost,127.0.0.1" -e "no_proxy=host.docker.internal,localhost,127.0.0.1" \
+  "${args[@]:1}"
