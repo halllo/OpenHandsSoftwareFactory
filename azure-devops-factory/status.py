@@ -13,10 +13,11 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
-from common import CHECKS, DONE_STATES, AzureDevOps, load_config, problems, still_working
+from common import CHECKS, DONE_STATES, AzureDevOps, has_tag, load_config, problems, still_working
 from gateway import CANVAS, HOME, Canvas
 
 BROWSER = CANVAS.replace("127.0.0.1", "localhost")  # the address Canvas is opened with
@@ -27,9 +28,7 @@ DOING = {"triage": "Triage", "developer": "Developing", "review": "Reviewing"}
 
 
 def next_step(config, item, pr, checks, base):
-    """(kind, text, step, delivery): what happens next. The delivery is the one that step would use."""
-    tags = [t.strip().lower() for t in item["fields"].get("System.Tags", "").split(";")]
-    number = item["id"]
+    """(kind, text, step, delivery): what happens next. That step's delivery ends with the last one."""
     if item["fields"]["System.State"] in DONE_STATES or (pr and pr["status"] == "completed"):
         return DONE, "Merged" if pr and pr["status"] == "completed" else "Closed", None, None
     if pr:
@@ -39,19 +38,28 @@ def next_step(config, item, pr, checks, base):
         if problem := problems(pr, results, base):
             if iteration > config["max_fix_rounds"]:
                 return NEEDS_YOU, f"Still {problem} after {config['max_fix_rounds']} fixes", None, None
-            return WAITING, f"Waiting for a fix: {problem}", "developer", f"{number}:{commit}:{problem}"
+            return WAITING, f"Waiting for a fix: {problem}", "developer", f":{commit}:{problem}"
         if not all(name in results for name in CHECKS):
             return WAITING, "Waiting for review", "review", commit
         if any(reviewer["vote"] < 0 for reviewer in pr.get("reviewers", [])):
             return NEEDS_YOU, "Someone voted against the pull request", None, None
         return WAITING, "Waiting for merge", "merge", None
-    if config["triage_tag"].lower() in tags:
-        return WAITING, "Waiting for triage", "triage", None
-    if config["ready_tag"].lower() in tags:
-        return WAITING, "Waiting for the developer", "developer", str(number)
-    if config["question_tag"].lower() in tags:
+    if has_tag(item, config["triage_tag"]):
+        return WAITING, "Waiting for triage", "triage", ""
+    if has_tag(item, config["ready_tag"]):
+        return WAITING, "Waiting for the developer", "developer", ""
+    if has_tag(item, config["question_tag"]):
         return NEEDS_YOU, "Answer triage's questions in the description", None, None
     return WAITING, "No factory tag", None, None
+
+
+def existing(azure, number):
+    """The work item, or None if it was deleted. Its pull request may still be there."""
+    try:
+        return azure.item(number)
+    except HTTPError as error:
+        if error.code != 404:
+            raise
 
 
 def cost(conversation):
@@ -70,10 +78,13 @@ def row(azure, item, pr, conversations, switched_on):
         kind, text = WORKING, DOING.get(running["tags"].get("factorystep"), "Working")
     elif kind == WAITING and step:
         last = next((c for c in mine if c["tags"].get("factorystep") == step), None)
-        if last and step == "triage":
-            delivery = f"{item['id']}:{azure.content_revision(item)}"
+        if last and step != "review":
+            delivery = azure.delivery(item) + delivery
         if last and last["tags"].get("factorydelivery") == delivery:
-            kind, text = NEEDS_YOU, f"The {step} agent stopped without finishing"
+            if last["execution_status"] in ("idle", "paused"):
+                text = f"The {step} agent is paused; the next check continues it"
+            else:
+                kind, text = NEEDS_YOU, f"The {step} agent stopped without finishing"
         elif step not in switched_on:
             text += " (switched off)"
     return {
@@ -106,7 +117,7 @@ class Factory:
 
     def load(self):
         config = self.config
-        azure = AzureDevOps(config, self.saved._get(f"/api/settings/secrets/{quote(config['token_secret'])}").strip())
+        azure = AzureDevOps(config, self.saved.token())
         with ThreadPoolExecutor(8) as pool:
             every = pool.submit(self.conversations)
             automations = pool.submit(self.canvas, "/api/automation/v1?limit=100")
@@ -116,8 +127,9 @@ class Factory:
             prs = pulls.result()
             merged = sorted((pr["closedDate"], n) for n, pr in prs.items() if pr["status"] == "completed")
             wanted = {n for n, pr in prs.items() if pr["status"] == "active"} | {n for _, n in merged[-MERGED_SHOWN:]}
-            for item in pool.map(azure.item, wanted - set(items)):
-                items[item["id"]] = item
+            for item in pool.map(lambda n: existing(azure, n), wanted - set(items)):
+                if item:
+                    items[item["id"]] = item
             on = {a["name"].split()[-1]: bool(a.get("enabled")) for a in automations.result()["automations"]
                   if a["name"].startswith("Azure DevOps ")}
             every = every.result()

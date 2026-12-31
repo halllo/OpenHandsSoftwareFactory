@@ -49,9 +49,10 @@ def run(azure):
         if listed["status"] != "active":
             continue
         number = listed["pullRequestId"]
-        pr = azure.call(f"{azure.repo_api}/pullrequests/{number}")
-        reason = blocker(azure, pr)
-        print(f"!{number}: {reason or merge(azure, pr)}", flush=True)
+        with azure.separately(f"!{number}"):
+            pr = azure.call(f"{azure.repo_api}/pullrequests/{number}")
+            reason = blocker(azure, pr)
+            print(f"!{number}: {reason or merge(azure, pr)}", flush=True)
 
 
 if __name__ == "__main__":

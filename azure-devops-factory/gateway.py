@@ -78,11 +78,18 @@ def presented_key(header):
 
 # --- Azure DevOps rules ---------------------------------------------------
 
+def hex_number(text):
+    """Stricter than int(), which also accepts signs, spaces and 0x."""
+    if not re.fullmatch(rb"[0-9a-fA-F]+", text):
+        raise ValueError("not a hexadecimal number")
+    return int(text, 16)
+
+
 def pushed_refs(body):
     """(old, new, ref) for each ref in a git push. Raises ValueError on anything unusual."""
     refs, position = [], 0
     while True:
-        size = int(body[position:position + 4], 16)
+        size = hex_number(body[position:position + 4])
         if size == 0:
             return refs
         if size < 5 or position + size > len(body):
@@ -112,6 +119,8 @@ def _triage_update(grant, changes):
         if change.get("op") not in ("add", "replace"):
             return f"operation {change.get('op')} isn't allowed"
         if path == "/fields/System.Tags":
+            if change["op"] != "replace":
+                return 'System.Tags needs "replace", because "add" keeps the old tags'
             if value not in grant["tags"]:
                 return f"System.Tags must be one of {grant['tags']}"
         elif path == PRIORITY:
@@ -129,8 +138,8 @@ def _new_pull_request(grant, body):
         return f"the source must be refs/heads/{grant['branch']}"
     if body.get("targetRefName") != grant["base"]:
         return f"the target must be {grant['base']}"
-    if any(str(ref.get("id")) != str(grant["item"]) for ref in body.get("workItemRefs") or []):
-        return "only this key's work item can be linked"
+    if any(set(ref) != {"id"} or str(ref["id"]) != str(grant["item"]) for ref in body.get("workItemRefs") or []):
+        return "only this key's work item can be linked, and only by its id"
     return None
 
 
@@ -155,7 +164,7 @@ def refusal(config, grant, method, path, query, body):
     role, item, pr = grant.get("role"), grant.get("item"), grant.get("pr")
     if role not in ("triage", "developer", "review"):
         return "this key isn't for Azure DevOps"
-    if not re.fullmatch(r"(/[\w.$ -]+)+", path, re.ASCII) or any(set(part) == {"."} for part in path.split("/")):
+    if not re.fullmatch(r"(/[\w.$ -]+)+", path, re.ASCII) or any(not part.strip(" .") for part in path[1:].split("/")):
         return "unusual path"
 
     def at(pattern):
@@ -190,6 +199,8 @@ def refusal(config, grant, method, path, query, body):
             return f"only {allowed} can be pushed, and not deleted"
         return None
 
+    if method not in ("POST", "PATCH"):
+        return f"{role} isn't allowed to do this"
     try:
         data = json.loads(body)
     except ValueError:
@@ -298,9 +309,11 @@ class Canvas:
             self.cache[path] = (value, time.time() + 60)
         return value
 
+    def token(self):
+        return self._get(f"/api/settings/secrets/{quote(self.config['token_secret'])}").strip()
+
     def azure_auth(self):
-        token = self._get(f"/api/settings/secrets/{quote(self.config['token_secret'])}").strip()
-        return "Basic " + base64.b64encode(f":{token}".encode()).decode()
+        return "Basic " + base64.b64encode(f":{self.token()}".encode()).decode()
 
     def bedrock(self):
         llm = json.loads(self._get(f"/api/profiles/{quote(self.config['bedrock_profile'])}"))["config"]
@@ -339,7 +352,7 @@ class Gateway(BaseHTTPRequestHandler):
         encoding = self.headers.get("Transfer-Encoding", "").lower()
         if encoding == "chunked":
             parts, total = [], 0
-            while size := int(self.rfile.readline(100).split(b";")[0], 16):
+            while size := hex_number(self.rfile.readline(100).split(b";")[0].strip()):
                 total += size
                 if total > MAX_BODY:
                     raise ValueError("body too large")
@@ -385,7 +398,7 @@ class Gateway(BaseHTTPRequestHandler):
             upstream = http.client.HTTPSConnection(host, timeout=600)
             try:
                 upstream.request(self.command, path, body=body or None, headers=headers)
-                response = upstream.getresponse()  # redirects are passed on, not followed
+                response = upstream.getresponse()  # redirects aren't followed
                 started = True
                 self.relay(response, bedrock=host.startswith("bedrock"))
             finally:
@@ -438,6 +451,8 @@ class Gateway(BaseHTTPRequestHandler):
             query = f"api-version={parse_qs(query).get('api-version', ['7.1'])[0]}" if "/_apis/" in rest else ""
             query = quote(query, safe="=.-")
         headers = {name: self.headers[name] for name in FORWARD if name in self.headers}
+        if any("\n" in value or "\r" in value for value in headers.values()):
+            raise ValueError("a header continues on the next line")
         headers["Authorization"] = self.canvas.azure_auth()
         return "dev.azure.com", quote(prefix + rest, safe="/$") + (f"?{query}" if query else ""), headers
 
@@ -457,21 +472,32 @@ class Gateway(BaseHTTPRequestHandler):
         for name in ("Content-Type", "Content-Encoding", "x-amzn-requestid", "x-amzn-errortype", "Retry-After"):
             if value := response.headers.get(name):
                 self.send_header(name, value)
-        bodyless = self.command == "HEAD" or response.status in (204, 304)
-        if not bodyless:
+        has_body, listening, tail = response.status not in (204, 304), True, b""
+        if has_body:
             self.send_header("Transfer-Encoding", "chunked")
-        self.end_headers()
-        tail = b""
-        while not bodyless and (chunk := response.read1(65536)):
-            self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
-            self.wfile.flush()
+        try:
+            self.end_headers()
+        except OSError:
+            listening = False
+        while has_body and (chunk := response.read1(65536)):
             tail = (tail + chunk)[-65536:]
-        if not bodyless:
-            self.wfile.write(b"0\r\n\r\n")
+            if listening:
+                try:
+                    self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
+                except OSError:
+                    listening = False
+            if not listening and not bedrock:  # a model's answer is read to its end, where its token count is
+                break
+        # Count before the last write: the agent may have left.
         tokens = used_tokens(tail) if bedrock and response.status == 200 else 0
         if tokens:
             self.budget.add(tokens)
-        self.note(response.status, f"{tokens} tokens" if bedrock else "")
+        self.note(response.status, " ".join(filter(None, (
+            f"{tokens} tokens" if bedrock else "", "" if listening else "(the agent closed the connection)"))))
+        if not listening:
+            self.close_connection = True
+        elif has_body:
+            self.wfile.write(b"0\r\n\r\n")
 
 
 def main():

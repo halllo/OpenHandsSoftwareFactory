@@ -1,11 +1,16 @@
 """Offline tests for the gateway: what agents may do with their key, and what is refused."""
 
+import http.client
 import json
+import socket
 import tempfile
+import threading
 import time
 import unittest
 from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import gateway
@@ -94,6 +99,7 @@ class RulesTest(unittest.TestCase):
                 ("GET", "/_apis/policy/configurations", b""),
                 ("GET", f"{REPO}/../other/items", b""),
                 ("GET", f"{REPO}//items", b""),
+                ("GET", f"{REPO}/.. /other", b""),
                 ("GET", f"{REPO}/items%2f..", b""),
             )
         ]
@@ -102,7 +108,8 @@ class RulesTest(unittest.TestCase):
     def test_triage_changes_only_its_fields(self):
         self.check([
             (TRIAGE, "PATCH", ITEM, patch("System.State", "Closed")),
-            (TRIAGE, "PATCH", ITEM, patch("System.Tags", "anything")),
+            (TRIAGE, "PATCH", ITEM, patch("System.Tags", "anything", "replace")),
+            (TRIAGE, "PATCH", ITEM, patch("System.Tags", "openhands-ready", "add")),
             (TRIAGE, "PATCH", ITEM, patch("Microsoft.VSTS.Common.Priority", 9)),
             (TRIAGE, "PATCH", ITEM, [{"op": "add", "path": "/relations/-", "value": {}}]),
             (TRIAGE, "PATCH", ITEM, [{"op": "remove", "path": "/fields/System.Tags"}]),
@@ -122,6 +129,7 @@ class RulesTest(unittest.TestCase):
             (BUILD, "POST", path, push((ZERO, A, "refs/tags/v1"))),
             (BUILD, "POST", path, push((A, ZERO, "refs/heads/openhands/wi-5"))),
             (BUILD, "POST", path, b"zzzz"),
+            (BUILD, "POST", path, push(own).replace(b"00", b"0x", 1)),
             (BUILD, "POST", path, b"00ff" + b"x"),
             (BUILD, "POST", path, b""),
             (TRIAGE, "POST", path, push(own)),
@@ -136,6 +144,8 @@ class RulesTest(unittest.TestCase):
             (BUILD, "POST", path, {**NEW_PR, "sourceRefName": "refs/heads/other"}),
             (BUILD, "POST", path, {**NEW_PR, "targetRefName": "refs/heads/release"}),
             (BUILD, "POST", path, {**NEW_PR, "workItemRefs": [{"id": "6"}]}),
+            (BUILD, "POST", path, {**NEW_PR, "workItemRefs": [{"id": "5", "Id": "6"}]}),
+            (BUILD, "POST", path, {**NEW_PR, "workItemRefs": [{"id": "5", "url": "https://x/6"}]}),
             (BUILD, "POST", path, {**NEW_PR, "autoCompleteSetBy": {"id": "x"}}),
             (BUILD, "POST", path, {**NEW_PR, "reviewers": [{"vote": 10}]}),
             (FIX, "POST", path, NEW_PR),
@@ -195,6 +205,118 @@ class WebsiteTest(unittest.TestCase):
             connect.assert_not_called()
             self.assertEqual(Fake("OK.example:443").answers, [502])  # allowed, but unreachable here
             connect.assert_called_once()
+
+
+class Upstream(BaseHTTPRequestHandler):
+    """Stands in for Azure DevOps and Bedrock."""
+
+    protocol_version, seen, answer = "HTTP/1.1", [], b"{}"
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        size = int(self.headers.get("Content-Length") or 0)
+        self.seen.append((self.path, dict(self.headers), self.rfile.read(size)))
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(self.answer)))
+        self.end_headers()
+        self.wfile.write(self.answer)
+
+    do_GET = do_PATCH = do_POST
+
+
+class HttpTest(unittest.TestCase):
+    """Real requests through the gateway to a fake server."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.budget = gateway.Budget(Path(folder.name) / "usage.json", 1000)
+        canvas = SimpleNamespace(key="c", azure_auth=lambda: "Basic real", bedrock=lambda: {
+            "id": "A", "secret": "s", "session": None, "region": "eu", "model": "m"})
+        settings = {"config": CONFIG, "canvas": canvas, "budget": self.budget}
+        self.upstream = self.serve(type("Up", (Upstream,), {"seen": []}))
+        self.port = self.serve(type("G", (gateway.Gateway,), settings)).server_port
+        target = f"127.0.0.1:{self.upstream.server_port}"
+        plain = lambda host, timeout: http.client.HTTPConnection(target, timeout=timeout)  # noqa: E731
+        for patcher in (mock.patch.object(gateway.http.client, "HTTPSConnection", plain), mock.patch("builtins.print")):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def serve(self, handler):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server
+
+    def send(self, grant, method, path, body=b"", *headers):
+        """Raw, because http.client wouldn't send some of these. Returns the whole answer."""
+        lines = [f"{method} {path} HTTP/1.1", "Host: g", f"Authorization: Bearer {make_key('c', grant)}", "Connection: close"]
+        if not any(h.startswith("Transfer-Encoding") for h in headers):
+            lines.append(f"Content-Length: {len(body)}")
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as connection:
+            connection.sendall("\r\n".join([*lines, *headers, "", ""]).encode() + body)
+            return b"".join(iter(lambda: connection.recv(65536), b""))
+
+    def azure(self, path):
+        return f"/{CONFIG['organization']}/{CONFIG['project']}{path}"
+
+    def test_replaces_the_key_and_drops_other_headers_and_options(self):
+        body = json.dumps(patch("System.History", "x")).encode()
+        answer = self.send(TRIAGE, "PATCH", self.azure(ITEM) + "?bypassRules=true&api-version=7.1", body,
+                           "X-HTTP-Method-Override: DELETE", "Cookie: a=b", "Content-Type: application/json-patch+json")
+        self.assertIn(b" 200 ", answer)
+        (path, headers, sent), = self.upstream.RequestHandlerClass.seen
+        self.assertEqual((path, sent), (self.azure(ITEM) + "?api-version=7.1", body))
+        self.assertEqual(headers["Authorization"], "Basic real")
+        self.assertEqual(headers["Content-Type"], "application/json-patch+json")
+        self.assertFalse({"X-HTTP-Method-Override", "Cookie"} & set(headers))
+
+    def test_malformed_requests_never_arrive(self):
+        chunked = "Transfer-Encoding: chunked"
+        for body, *headers in ((b"-1\r\nxx", chunked), (b"0x2\r\nxx\r\n0\r\n\r\n", chunked), (b"", "Transfer-Encoding: x"),
+                               (b"", "Accept: a\r\n X-HTTP-Method-Override: DELETE")):
+            with self.subTest(body=body, headers=headers):
+                self.assertIn(b" 400 ", self.send(TRIAGE, "GET", self.azure(ITEM), body, *headers))
+        self.assertIn(b" 401 ", self.send({"expires": 1}, "GET", self.azure(ITEM)))
+        self.assertIn(b" 403 ", self.send(TRIAGE, "GET", "/other/project" + ITEM))
+        self.assertEqual(self.upstream.RequestHandlerClass.seen, [])
+
+    def test_explains_a_refused_method(self):
+        self.assertIn(b"triage isn't allowed to do this", self.send(TRIAGE, "DELETE", self.azure(REPO)))
+
+    def test_accepts_a_chunked_push(self):
+        body = push((ZERO, A, "refs/heads/openhands/wi-5"))
+        chunks = b"%X;x=1\r\n%s\r\n0\r\n\r\n" % (len(body), body)
+        self.assertIn(b" 200 ", self.send(BUILD, "POST", self.azure(f"{GIT}/git-receive-pack"), chunks, "Transfer-Encoding: chunked"))
+        self.assertEqual(self.upstream.RequestHandlerClass.seen[0][2], body)
+
+    def test_the_model_needs_its_key_and_budget(self):
+        self.upstream.RequestHandlerClass.answer = b'{"usage":{"inputTokens":600,"outputTokens":400}}'
+        self.assertIn(b" 403 ", self.send(BUILD, "POST", "/bedrock/model/m/converse", b"{}"))
+        self.assertIn(b" 403 ", self.send(MODEL, "POST", "/bedrock/model/other/converse", b"{}"))
+        self.assertIn(b"inputTokens", self.send(MODEL, "POST", "/bedrock/model/m/converse", b"{}"))
+        self.assertIn(b"daily token limit", self.send(MODEL, "POST", "/bedrock/model/m/converse", b"{}"))
+
+    def test_counts_tokens_even_if_the_agent_leaves(self):
+        class Gone(gateway.Gateway):
+            def __init__(self, budget):  # no connection: only relay is tested
+                self.budget, self.noted = budget, []
+                self.wfile = mock.Mock(write=mock.Mock(side_effect=BrokenPipeError))
+                self.request_version, self.requestline, self.close_connection = "HTTP/1.1", "", False
+
+            def note(self, status, detail=""):
+                self.noted.append(detail)
+
+        chunks = [b"x" * 10, b'"usage":{"inputTokens":7,"outputTokens":5}', b""]
+        gone = Gone(self.budget)
+        gone.relay(SimpleNamespace(status=200, headers={}, read1=lambda _: chunks.pop(0)), bedrock=True)
+        self.assertEqual(json.loads(self.budget.path.read_text())["tokens"], 12)
+        self.assertEqual(gone.noted, ["12 tokens (the agent closed the connection)"])
+        self.assertTrue(gone.close_connection)
 
 
 class BedrockTest(unittest.TestCase):

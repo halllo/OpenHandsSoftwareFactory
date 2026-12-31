@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Canvas calls this instead of docker. It passes everything on to Podman, with five changes:
+# Canvas calls this instead of docker. It passes everything on to Podman, with six changes:
 # - Canvas sets HOME to a path that only exists in the container. Podman needs the real one to
 #   find its machine, so restore it here and pass Canvas's value on explicitly.
 # - Agent containers join a network without internet access. Only the gateway is reachable.
@@ -9,9 +9,11 @@
 #   device and a readable /proc. The image keeps the capabilities away from the agent itself, and nothing
 #   here gives it access to the Mac's Podman.
 # - With our own image, Aspire's sockets are kept in the container instead of the shared home folder.
+# - When Canvas removes a container that it couldn't stop, the images and data of its containers go too.
 set -euo pipefail
 container_home="$HOME"
 export HOME="$CANVAS_REAL_HOME"
+[[ "${1:-}" == "rm" ]] && exec podman rm --volumes "${@:2}"
 [[ "${1:-}" == "run" ]] || exec podman "$@"
 shift
 

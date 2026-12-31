@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Starts OpenHands Agent Canvas on this Mac; each conversation runs in its own Podman container.
-# Extra arguments go to agent-canvas, e.g. ./start-canvas.sh --port 3000
+# Extra arguments go to agent-canvas. Keep its port: the factory expects Canvas on 8000.
 set -euo pipefail
 cd "$(dirname "$0")"
 
-docker info >/dev/null 2>&1 || { echo "Podman is not reachable. Run: podman machine start" >&2; exit 1; }
+podman info >/dev/null 2>&1 || { echo "Podman is not reachable. Run: podman machine start" >&2; exit 1; }
 
 # bin/docker makes Podman work with the way Canvas calls docker, and isolates the agents.
 export CANVAS_REAL_HOME="$HOME"
@@ -13,8 +13,8 @@ export PATH="$PWD/bin:$PATH"
 export OH_CONVERSATION_RUNTIME=docker
 # Agent Server 1.73.1, the version agent-canvas 1.60.0 pins. Update both together.
 agent_server=ghcr.io/openhands/agent-server@sha256:00e941ec17090190bf44298fb522ac5127970f31a1dff79e40e6d5048a168d9d
-# Agents use that image plus playwright-cli and containers of their own. It's built once, and again when
-# agent-image/ or the base changes.
+# Agents use that image plus the tools in agent-image/. It's built once, and again when that folder or the
+# base changes.
 if [[ -z "${OH_CONVERSATION_IMAGE:-}" ]]; then
   version="$( (echo "$agent_server"; cat agent-image/*) | shasum -a 256 | cut -c1-12)"
   OH_CONVERSATION_IMAGE="localhost/openhands-agent:$version"
@@ -50,7 +50,13 @@ podman create --name openhands-relay --network "openhands-agents:ip=$AGENT_RELAY
   --read-only --user 65534:65534 --memory 64m -v "$PWD/bin/relay.py:/relay.py:ro" \
   --entrypoint python3 "$OH_CONVERSATION_IMAGE" /relay.py "$AGENT_RELAY_IP" "$AGENT_GATEWAY_PORT" >/dev/null
 podman start openhands-relay >/dev/null
+# A change to agent-image/ leaves the previous image behind, over 6 GB. Remove those that no container uses.
+if [[ -n "${AGENT_CONTAINERS:-}" ]]; then
+  podman images --format '{{.Repository}}:{{.Tag}}' localhost/openhands-agent |
+    grep -vxF "$OH_CONVERSATION_IMAGE" | xargs podman rmi >/dev/null 2>&1 || true
+fi
 
+mkdir -p "$HOME/.openhands"  # Canvas creates it too, but only later
 # Holds the real Azure DevOps and Bedrock credentials for the factory's agents. Stops with Canvas.
 python3 -B azure-devops-factory/gateway.py >>"$HOME/.openhands/factory-gateway.log" 2>&1 &
 # Shows each work item's phase, agent and cost. Only for this Mac; stops with Canvas too.

@@ -38,23 +38,24 @@ def run(azure):
         if pr["status"] != "active" or pr.get("isDraft"):
             continue
         number = pr["pullRequestId"]
-        iteration, commit, results = azure.checks(pr)
-        if all(name in results for name in CHECKS):
-            print(f"!{number}: already reviewed {results}", flush=True)
-            continue
-        prompt = PROMPT.format(
-            pr=number,
-            title=pr["title"],
-            commit=commit,
-            iteration=iteration,
-            item=describe(azure.item(item_id)),
-            rules=azure.rules(),
-            repository=config["repository"],
-            base=azure.default_branch,
-            pr_api=azure.for_agent(f"{azure.repo_api}/pullrequests/{number}"),
-        )
-        grant = {"role": "review", "item": item_id, "pr": number, "iteration": iteration}
-        work.append((f"!{number} review", f"pr:{number}", commit, prompt, grant))
+        with azure.separately(f"!{number}"):
+            iteration, commit, results = azure.checks(pr)
+            if all(name in results for name in CHECKS):
+                print(f"!{number}: already reviewed {results}", flush=True)
+                continue
+            prompt = PROMPT.format(
+                pr=number,
+                title=pr["title"],
+                commit=commit,
+                iteration=iteration,
+                item=describe(azure.item(item_id)),
+                rules=azure.rules(),
+                repository=config["repository"],
+                base=azure.default_branch,
+                pr_api=azure.for_agent(f"{azure.repo_api}/pullrequests/{number}"),
+            )
+            grant = {"role": "review", "item": item_id, "pr": number, "iteration": iteration}
+            work.append((f"!{number} review", f"pr:{number}", commit, prompt, grant))
     print(f"{len(work)} pull request(s) to review", flush=True)
     start_agents(azure, work)
 

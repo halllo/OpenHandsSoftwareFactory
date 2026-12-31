@@ -28,7 +28,7 @@ RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends libicu7
 # docker compose. It needs to gain two rights through newuidmap and newgidmap, so bin/docker can't set
 # no-new-privileges. In return, no other program in this image can gain any.
 RUN apt-get update -qq && \
-    apt-get install -y -qq --no-install-recommends podman uidmap passt netavark aardvark-dns crun nftables libcap2-bin && \
+    apt-get install -y -qq --no-install-recommends podman uidmap passt netavark aardvark-dns crun catatonit nftables libcap2-bin && \
     rm -rf /var/lib/apt/lists/* && \
     find / -xdev -type f -perm /6000 -exec chmod a-s {} + && \
     setcap cap_setuid=ep /usr/bin/newuidmap && setcap cap_setgid=ep /usr/bin/newgidmap && \
@@ -45,7 +45,6 @@ ENV MSBUILDDISABLENODEREUSE=1 UseSharedCompilation=false
 ENV PLAYWRIGHT_MCP_CONFIG=/etc/playwright-cli.json \
     PLAYWRIGHT_MCP_OUTPUT_DIR=/tmp/playwright-cli \
     PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 \
-    CONTAINERS_STORAGE_CONF=/etc/containers/storage.conf \
     DOCKER_HOST=unix:///tmp/agent-podman.sock \
     DOCKER_CONFIG=/tmp/agent-docker \
     DOCKER_BUILDKIT=0

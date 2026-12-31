@@ -50,7 +50,7 @@ def call(method, path, body=None, content_type="application/json"):
 
 def save_gateway_llm():
     """A copy of the Bedrock profile that uses the gateway instead of real AWS keys."""
-    llm = call("GET", f"/api/profiles/{config['bedrock_profile']}")["config"]
+    llm = call("GET", f"/api/profiles/{quote(config['bedrock_profile'])}")["config"]
     secret = {name for name in llm if name.startswith("aws_") or name.endswith("api_key")}
     llm = {name: value for name, value in llm.items() if name not in secret and value is not None}
     llm.update(

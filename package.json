@@ -1,15 +1,13 @@
 {
-  "name": "openhandssoftwarefactory",
-  "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "name": "openhands-software-factory",
+  "private": true,
+  "license": "MIT",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "cd azure-devops-factory && python3 -m unittest"
   },
-  "keywords": [],
-  "author": "",
-  "license": "ISC",
-  "type": "commonjs",
+  "engines": {
+    "node": ">=24"
+  },
   "dependencies": {
     "@openhands/agent-canvas": "1.60.0"
   }

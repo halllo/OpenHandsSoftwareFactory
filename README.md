@@ -58,8 +58,9 @@ Then open <http://localhost:8000>. The [status page](http://localhost:18011) sho
               │                               │                   │
               ▼                               ▼                   │
     ┌───────────────────┐           ┌───────────────────┐         │
-    │  Amazon Bedrock   │           │   Azure DevOps    │◄────────┘
-    └───────────────────┘           └───────────────────┘
+    │  Amazon Bedrock,  │           │   Azure DevOps    │◄────────┘
+    │  allowed websites │           └───────────────────┘
+    └───────────────────┘
 ```
 
 ## The factory
@@ -70,10 +71,10 @@ Four steps take a work item from rough idea to merged code: **triage**, **develo
 
 - **Agents hold no real credentials.** They get limited keys that work only at the gateway.
 - **Agents have no internet access.** Their Podman network has no way out except a small relay container, which leads only to the gateway. Websites must be listed in `allowed_hosts`; npm, NuGet, Docker Hub and Microsoft's container registry are.
-- **Agents can read `~/.agents/skills`,** but not change it. Don't keep secrets there. Nothing else from your home folder is shared.
-- **Agents can run containers, but only inside their own.** They use a separate, rootless Podman in there and have no access to the Mac's. This needs somewhat looser settings for the agent container: three capabilities that only two helper programs can use, no `no-new-privileges`, an unmasked `/proc`, access to `/dev/net/tun`, and the SELinux type for container engines.
+- **Agents can read `~/.agents/skills`,** but not change it. Don't keep secrets there. From the rest of your home folder, they see only their own conversation's files, and a local repo if you open one in a chat.
+- **Agents can run containers, but only inside their own.** They use a separate, rootless Podman in there and have no access to the Mac's. This needs somewhat looser settings for the agent container: three capabilities that are kept away from the agent itself, no `no-new-privileges`, an unmasked `/proc`, access to `/dev/net/tun`, and the SELinux type for container engines.
 
-**Known gaps:** Canvas's default profile gets every secret, so use `protected-chat` for your own chats. Agents share a network and could try to reach each other.
+**Known gaps:** Canvas's default profile gets every secret, so use `protected-chat` for your own chats. Agents share a network and could try to reach each other. `allowed_hosts` checks only the address an agent asks for, so other websites on the same servers might be reachable too.
 
 ## Files
 

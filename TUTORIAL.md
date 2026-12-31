@@ -15,13 +15,21 @@ You'll start Canvas, let an agent build a calculator, then connect Azure DevOps 
 
 ## 1. Start Canvas
 
-You need Node.js, Python 3 and a Podman machine with about 8 GB of memory.
+You need Node.js 24 or later, Python 3.11 or later, [uv](https://docs.astral.sh/uv/) and Podman. If you don't have a Podman machine yet, create one:
+
+```bash
+podman machine init --cpus 4 --memory 8192
+```
+
+Then start Canvas:
 
 ```bash
 npm install            # first time only
 podman machine start   # if it isn't running
 ./start-canvas.sh      # leave this terminal open; Ctrl+C stops Canvas
 ```
+
+The first start builds the agents' container image. That can take 10 minutes or more, and needs about 9 GB of disk space.
 
 Open <http://localhost:8000>. On the first visit, choose **OpenHands** and click **Next**.
 
@@ -41,7 +49,7 @@ For Amazon Bedrock, open the **All** tab and fill in:
 
 Click **Next**, then **Close**.
 
-Now install the protected agent profiles and the automations (which start switched off):
+Now, in a second terminal, install the protected agent profiles and the automations (which start switched off):
 
 ```bash
 python3 azure-devops-factory/deploy.py
@@ -73,7 +81,7 @@ open "$(ls -td ~/.openhands/runtime-data/*/ | head -1)workspace"
 
 ## 4. Connect Azure DevOps
 
-This example uses a repo that contains the calculator. To use your own repo:
+This example uses a repo that contains the calculator. To follow along, push the files in [tutorial/calculator](tutorial/calculator) to `main` of a new Azure DevOps repo. In any repo you use:
 
 - Add an `AGENTS.md` with the rules agents must follow, such as how to run the tests.
 - Under **Project settings → Repositories → your repo → Policies → main**, require **1 reviewer** and allow requestors to approve their own changes. Otherwise the merge automation can't approve, because all steps share your account.
@@ -104,12 +112,14 @@ Agents never see your Azure DevOps token or AWS keys. They only get keys for a [
 
 **Agent in its container → gateway on your Mac → Azure DevOps / Bedrock**
 
-The gateway is also all they can reach: no services on your Mac, and no internet except [allowed websites](#allowing-websites).
+The gateway is also their only way out: no services on your Mac, and no internet except [allowed websites](#allowing-websites).
+
+The three Azure DevOps keys can read the repo and their one work item. Apart from that:
 
 | Key for | Allows only |
 |---|---|
-| **Triage** | Reading the repo, and updating criteria, priority, tags and comments of its one work item |
-| **Developer** | Pushing to its own `openhands/wi-…` branch and opening one pull request |
+| **Triage** | Updating criteria, priority, tags and comments of its work item |
+| **Developer** | Pushing to its own `openhands/wi-…` branch, opening one pull request, editing its text and replying to comments |
 | **Review** | Commenting on its one pull request and recording the results |
 | **Model** | The one Bedrock model, up to a daily token limit shared with your own chats |
 
@@ -139,20 +149,24 @@ use: { launchOptions: { executablePath: process.env.CHROME_BIN } }
 
 Agents can use `docker` and `docker compose`, for example to test a backend with its database. These containers run inside the agent's own container, so they share its 2 GB of memory.
 
-They can use any public image from Docker Hub and Microsoft's registry (`mcr.microsoft.com`). Each conversation downloads its images again.
+They can use any public image from Docker Hub and Microsoft's registry (`mcr.microsoft.com`). Each conversation downloads its images again. Compose files that set `hostname` don't work; that line has to be removed.
 
 The .NET 10 and 11 SDKs and the Aspire CLI are installed too. `aspire start` runs an app's databases the same way.
 
 Two agents can use the same port, because each has its own network address.
 
-Everything in these containers is deleted when the agent's container stops, 5 minutes after the agent finishes. The files in its workspace stay.
+Everything in these containers is deleted when the agent's container stops, about 5 minutes after it was last used. The files in its workspace stay.
 
 ### Allowing websites
 
-Agents can download npm and NuGet packages and container images. All other websites are blocked. To allow one, add its exact address to `allowed_hosts` in `config.json` and restart Canvas:
+Agents can download npm and NuGet packages and container images. All other websites are blocked. To allow one, add its exact address to the end of `allowed_hosts` in `config.json`, keep the others, and restart Canvas. A list in `config.local.json` replaces the whole list, so it needs all of them too:
 
 ```json
-"allowed_hosts": ["registry.npmjs.org", "api.nuget.org", "example.com"]
+"allowed_hosts": [
+  "registry.npmjs.org",
+  …
+  "example.com"
+]
 ```
 
 Microsoft's registry sends downloads from a server near you. `westeurope.data.mcr.microsoft.com` is listed; elsewhere, use the address from the error message.
@@ -189,7 +203,7 @@ The links lead to the work item, the agent's conversation and the pull request. 
 
 <img src="tutorial/images/9-triage.png" width="600" alt="Triage's acceptance criteria">
 
-If something important is unclear, it asks in a comment and sets `openhands-question` instead. Put your answers in the **description**, because agents don't read comments on work items. Then change the tag back to `openhands-triage`.
+If something important is unclear, it asks in a comment and sets `openhands-question` instead. Put your answers in the **description** (for a bug, the repro steps), because agents don't read comments on work items. Then change the tag back to `openhands-triage`.
 
 **Developer** opened a pull request. **Review** found a bug and failed it, so the developer fixed it and also resolved a conflict with `main`:
 
@@ -216,14 +230,15 @@ Each automation starts at most one agent per check, and no new agent starts whil
 
 The wide x² key shows the limit: agents check your criteria, not your taste. If looks matter, say so in the work item.
 
-If two work items contradict each other, review keeps failing the second one. Correct its acceptance criteria, and the developer continues with the next check.
+If two work items contradict each other, review keeps failing the second one. Correct its acceptance criteria, and the developer tries again with the next check, up to the limit of 3 fixes.
 
 ## 9. Stay in control
 
 - **Block one merge:** vote **Reject** or **Wait for author** on the pull request.
 - **Always merge yourself:** leave the merge automation off, then approve and complete pull requests in Azure DevOps.
 - **Stop everything:** turn off all four switches. Agents that are already running finish their work.
-- **Endless fixes:** the developer stops after 3 fixes. Then it's your turn.
+- **Endless fixes:** the developer stops after 3 fixes. Then push a fix to the pull request's branch yourself. Review tests it as usual.
+- **Drop a work item:** remove its tag, then abandon its pull request. With the tag, the developer would start again.
 - **See what agents did:** `tail -f ~/.openhands/factory-gateway.log` shows every request and every refusal.
 - **Change the factory:** edit [config.json](azure-devops-factory/config.json) (tags, number of agents and fixes, daily token limit) or the prompts in [triage.py](azure-devops-factory/triage.py), [developer.py](azure-devops-factory/developer.py) and [review.py](azure-devops-factory/review.py). Then run `deploy.py` again; your switches stay as they are. After changing `config.json`, also restart Canvas.
 - **Shut down:** press Ctrl+C in the Canvas terminal. The factory only works while Canvas runs; switches that are on stay on for the next start.
@@ -244,4 +259,5 @@ If two work items contradict each other, review keeps failing the second one. Co
 | "… isn't in allowed_hosts" or "CONNECT tunnel failed" | The website is blocked: see [Allowing websites](#allowing-websites) |
 | Nothing happens | Check that Canvas is running and all four switches are on |
 | A work item is ignored | Check the tag, that it isn't closed, and that it has no open or merged pull request |
+| "The … agent stopped without finishing" | Open its conversation from the status page to see why. Then clarify the work item: any edit starts triage or the developer again. For a review, push a new commit |
 | A pull request isn't merged | Open **Azure DevOps merge**, scroll to **Runs** and open the logs of the latest run: they give the reason |

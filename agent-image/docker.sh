@@ -1,17 +1,28 @@
 #!/bin/sh
 # docker for agents: starts Podman's Docker-compatible service when it's first needed, then runs the real CLI.
-if ! curl -sf -m 5 --unix-socket /tmp/agent-podman.sock http://d/_ping >/dev/null 2>&1; then
+running() { curl -sf -m 5 --unix-socket /tmp/agent-podman.sock http://d/_ping >/dev/null 2>&1; }
+
+# Podman leaves health checks to systemd, which isn't here. Without them, depends_on would wait forever.
+# This runs each one at its own interval, for as long as the service ($1) runs.
+health_checks='
+while sleep 1 && kill -0 "$1"; do
+  for id in $(podman ps -q --filter health=starting --filter health=healthy --filter health=unhealthy); do
+    interval=$(podman inspect --format "{{.Config.Healthcheck.Interval.Seconds}}" "$id")
+    last=/tmp/agent-health-$id
+    [ -n "$(find "$last" -newermt "-$interval seconds")" ] && continue
+    touch "$last"
+    flock -n "$last" podman healthcheck run "$id" &  # a hanging check must not hold up the others
+  done
+done'
+
+if ! running; then
   (
-    flock -n 9 || exit 0
+    flock 9
+    running && exit  # another docker command has just started it
     setsid podman system service --time 0 "$DOCKER_HOST" >/tmp/agent-podman.log 2>&1 9>&- </dev/null &
-    # Podman leaves health checks to systemd, which isn't here. Without them, depends_on would wait forever.
-    setsid sh -c 'while sleep 2; do
-      for id in $(podman ps -q --filter health=starting --filter health=healthy --filter health=unhealthy); do
-        podman healthcheck run "$id"
-      done
-    done' >/dev/null 2>&1 9>&- </dev/null &
+    setsid sh -c "$health_checks" sh $! >/dev/null 2>&1 9>&- </dev/null &
     for _ in $(seq 50); do
-      curl -sf -m 1 --unix-socket /tmp/agent-podman.sock http://d/_ping >/dev/null 2>&1 && exit 0
+      running && exit
       sleep 0.2
     done
     echo "Podman didn't start, see /tmp/agent-podman.log" >&2

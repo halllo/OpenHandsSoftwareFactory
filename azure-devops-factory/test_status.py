@@ -39,8 +39,8 @@ class Azure:
     def checks(self, pr):
         return self.answer
 
-    def content_revision(self, item):
-        return 3
+    def delivery(self, item):
+        return "5:3"
 
 
 class StatusTest(unittest.TestCase):
@@ -76,12 +76,16 @@ class StatusTest(unittest.TestCase):
     def test_says_when_an_agent_stopped_without_a_result(self):
         for step, delivery, work_item, pr in (
             ("triage", "5:3", item("openhands-triage"), None),
-            ("developer", "5", item("openhands-ready"), None),
+            ("developer", "5:3", item("openhands-ready"), None),
             ("review", "abc", item(), pull()),
         ):
             with self.subTest(step):
                 self.assertEqual(self.see(work_item, pr, [agent(step, delivery, "error")])[0], "needs you")
+                self.assertEqual(self.see(work_item, pr, [agent(step, delivery, "paused")])[0], "waiting")
                 self.assertEqual(self.see(work_item, pr, [agent(step, "older", "finished")])[0], "waiting")
+
+        failed = [agent("developer", "5:3:abc:failed review", "finished")]
+        self.assertEqual(self.see(item(), pull(), failed, results={"review": "failed"})[0], "needs you")
 
     def test_names_a_switched_off_step(self):
         self.assertIn("switched off", self.see(item("openhands-ready"), on=ON - {"developer"})[1])

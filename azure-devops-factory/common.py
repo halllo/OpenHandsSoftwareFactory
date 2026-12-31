@@ -41,7 +41,6 @@ BOOKKEEPING = {f"System.{name}" for name in (
     "Rev", "ChangedDate", "ChangedBy", "RevisedDate", "AuthorizedDate", "AuthorizedAs", "PersonId", "Watermark")}
 
 
-
 def load_config():
     """config.json, with your own values from config.local.json, which git ignores."""
     here, config = Path(__file__).parent, {}
@@ -82,7 +81,7 @@ def plain(text):
 
 class AzureDevOps:
     def __init__(self, config, token):
-        self.config = config
+        self.config, self.failures = config, []
         self.org = f"https://dev.azure.com/{quote(config['organization'])}"
         self.base = f"{self.org}/{quote(config['project'])}/_apis"
         self.repo_api = f"{self.base}/git/repositories/{quote(config['repository'])}"
@@ -103,6 +102,20 @@ class AzureDevOps:
             if "json" not in response.headers.get("Content-Type", ""):
                 raise SystemExit("Azure DevOps rejected the token (expired or wrong scope?)")
             return json.load(response)
+
+    @contextmanager
+    def separately(self, label):
+        """Go on with the next item if Azure DevOps refuses this one. The run still fails at the end."""
+        try:
+            yield
+        except HTTPError as error:
+            text = error.read().decode(errors="replace")
+            try:
+                text = json.loads(text)["message"]
+            except (ValueError, KeyError, TypeError):
+                pass
+            self.failures.append(f"{label}: {error}: {text[:500]}")
+            print(self.failures[-1], flush=True)
 
     def rules(self):
         return RULES.format(
@@ -159,6 +172,10 @@ class AzureDevOps:
                 return update["rev"]
         return item["rev"]
 
+    def delivery(self, item):
+        """Changes when someone edits the work item, so that its step starts again."""
+        return f"{item['id']}:{self.content_revision(item)}"
+
     def tagged_items(self, *tags, closed=False):
         """Work items with one of these tags, most important first. Only open ones by default."""
 
@@ -167,15 +184,15 @@ class AzureDevOps:
 
         query = (
             "SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = '{}' "
-            "AND ({}) "
+            "AND ({}) {}"
             "ORDER BY [Microsoft.VSTS.Common.Priority], [System.Id]"
         ).format(
             literal(self.config["project"]),
             " OR ".join(f"[System.Tags] CONTAINS '{literal(tag)}'" for tag in tags),
+            "" if closed else "".join(f"AND [System.State] <> '{state}' " for state in sorted(DONE_STATES)),
         )
         found = self.call(f"{self.base}/wit/wiql", {"query": query})["workItems"]
-        items = [self.item(entry["id"]) for entry in found]
-        return [i for i in items if closed or i["fields"]["System.State"] not in DONE_STATES]
+        return [self.item(entry["id"]) for entry in found]
 
     def pull_requests(self):
         """The factory's PRs by work item id. Abandoned ones are ignored."""
@@ -206,6 +223,11 @@ class AzureDevOps:
         return latest["id"], latest["sourceRefCommit"]["commitId"], results
 
 
+def has_tag(item, tag):
+    tags = item["fields"].get("System.Tags", "").split(";")
+    return tag.lower() in (t.strip().lower() for t in tags)
+
+
 def problems(pr, results, base):
     """What the developer has to fix in this pull request, or an empty text."""
     found = ["failed review"] if {"failed", "error"} & set(results.values()) else []
@@ -216,9 +238,12 @@ def problems(pr, results, base):
 
 def describe(item):
     fields = item["fields"]
+    # Bugs usually have repro steps instead of a description.
+    texts = [plain(fields.get(name)) for name in ("System.Description", "Microsoft.VSTS.TCM.ReproSteps")]
+    description = "\n\n".join(filter(None, texts))
     return (
         f"Work item #{item['id']} ({fields['System.WorkItemType']}): {fields['System.Title']}\n\n"
-        f"Description:\n{plain(fields.get('System.Description')) or '(none)'}\n\n"
+        f"Description:\n{description or '(none)'}\n\n"
         f"Acceptance criteria:\n{plain(fields.get(CRITERIA)) or '(none)'}\n"
     )
 
@@ -263,8 +288,9 @@ def clear_steps(azure):
         for item in items:
             changed = datetime.fromisoformat(item["fields"]["System.ChangedDate"])
             if str(item["id"]) not in working and changed < settled:
-                azure.show_step(item["id"])
-                print(f"#{item['id']}: no agent is working on it any more", flush=True)
+                with azure.separately(f"#{item['id']}"):
+                    azure.show_step(item["id"])
+                    print(f"#{item['id']}: no agent is working on it any more", flush=True)
 
 
 def start_agents(azure, work):
@@ -282,8 +308,14 @@ def start_agents(azure, work):
             for label, subject, delivery, prompt, grant in work:
                 if started >= azure.config["max_agents_per_run"]:
                     break
-                if (running := len(running_agents())) >= limit:
-                    print(f"{label}: waiting, {running} of {limit} agents are running", flush=True)
+                running = running_agents()
+                labels = [c.get("tags") or {} for c in running]
+                if (str(grant["item"]), grant["role"]) in [(t.get("factoryitem"), t.get("factorystep")) for t in labels]:
+                    # Not even deliver() may touch it: that would swap its key for one with the new grant.
+                    print(f"{label}: its agent is still working", flush=True)
+                    continue
+                if len(running) >= limit:
+                    print(f"{label}: waiting, {len(running)} of {limit} agents are running", flush=True)
                     break
                 # The agent gets only this key: not the token, nor anything from its profile.
                 key = make_key(os.environ["SESSION_API_KEY"], grant, KEY_HOURS)
@@ -294,18 +326,21 @@ def start_agents(azure, work):
                     return prompt(item) if callable(prompt) else prompt
 
                 # The same delivery never starts twice, so repeated scans are safe.
-                result = dispatcher.deliver(
-                    subject=f"gateway:{azure.repo['id']}:{subject}", delivery=delivery, prompt=tag_and_render
-                )
-                print(f"{label}: {result['disposition']} {result['conversation_id']}", flush=True)
-                if result["disposition"] != "deduplicated":
+                with azure.separately(label):
+                    result = dispatcher.deliver(
+                        subject=f"gateway:{azure.repo['id']}:{subject}", delivery=delivery, prompt=tag_and_render
+                    )
+                    print(f"{label}: {result['disposition']} {result['conversation_id']}", flush=True)
+                    if result["disposition"] in ("deduplicated", "in_progress"):
+                        continue
                     started += 1
-                if result["disposition"] in ("created", "resumed", "retried"):
                     canvas(f"/api/conversations/{result['conversation_id']}", {"tags": {
                         "factoryitem": str(grant["item"]), "factorystep": grant["role"],
                         "factorydelivery": delivery,
                         "factorystarted": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                     }}, "PATCH")
+                    if result["disposition"] == "resumed":  # a paused agent gets no prompt, so no tag yet
+                        azure.show_step(grant["item"], grant["role"])
 
 
 def report(status, error=None):
@@ -331,6 +366,8 @@ def main(run):
         azure = AzureDevOps(config, load_token(config["token_secret"]))
         clear_steps(azure)
         run(azure)
+        if azure.failures:
+            raise SystemExit("\n".join(azure.failures))
     except (Exception, SystemExit) as error:
         report("FAILED", f"{type(error).__name__}: {error}")
         raise

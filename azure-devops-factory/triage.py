@@ -34,7 +34,11 @@ Steps:
      End it with exactly this, and don't promise anything else about what happens next:
      {how_to_answer}
    - System.Tags: {question_tags}
-   Change nothing else. If the "test" fails, someone edited the item: stop and say so.
+   Change nothing else. If the "test" fails, read the item again. The factory's own tags are
+   {factory_tags}. Try again with the new rev only if the item's texts and priority are still
+   as above, it still has the tag `{triage_tag}`, and its tags other than the factory's own
+   are exactly those in the System.Tags value above. Otherwise someone edited the item:
+   stop and say so.
    Read the item again and check that `{triage_tag}` is gone.
 4. Finish with a short summary of your decision.
 """
@@ -42,7 +46,7 @@ Steps:
 # Shown to the person who has to answer, right below the questions.
 HOW_TO_ANSWER = (
     "<p><b>How to answer:</b></p><ol>"
-    "<li>Write your answers into the <b>description</b> of this work item. Replies in comments are not read.</li>"
+    "<li>Write your answers into the <b>description</b> (for a bug: the repro steps) of this work item. Replies in comments are not read.</li>"
     "<li>Replace the tag <b>{question_tag}</b> with <b>{triage_tag}</b>.</li></ol>"
     "<p>The item is then checked again within about 5 minutes, while the factory is running.</p>"
 )
@@ -52,6 +56,7 @@ def run(azure):
     config = azure.config
     items = azure.tagged_items(config["triage_tag"])
     print(f"{len(items)} item(s) tagged {config['triage_tag']}", flush=True)
+    factory_tags = [config[k] for k in ("triage_tag", "ready_tag", "question_tag")] + [*config["working_tags"].values()]
     work = []
     for item in items:
         ours = {config[k].lower() for k in ("triage_tag", "ready_tag", "question_tag")}
@@ -69,14 +74,15 @@ def run(azure):
                 rev=item["rev"],
                 criteria_field=CRITERIA,
                 triage_tag=config["triage_tag"],
+                factory_tags=", ".join(f"`{tag}`" for tag in factory_tags),
                 ready_tags=json.dumps(ready),
                 question_tags=json.dumps(question),
                 how_to_answer=HOW_TO_ANSWER.format(**config),
             )
 
         # A new revision that is tagged again, e.g. after answers, is triaged again.
-        delivery = f"{item['id']}:{azure.content_revision(item)}"
-        work.append((f"#{item['id']}", f"triage:{item['id']}", delivery, prompt, grant))
+        with azure.separately(f"#{item['id']}"):
+            work.append((f"#{item['id']}", f"triage:{item['id']}", azure.delivery(item), prompt, grant))
     start_agents(azure, work)
 
 
